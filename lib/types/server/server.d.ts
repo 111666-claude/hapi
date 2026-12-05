@@ -97,7 +97,7 @@ type ReservedServerKeys = (
 
     // Private functions
     '_core' | '_initialize' | '_start' | '_stop' | '_cachePolicy' | '_createCache' |
-    '_clone' | '_ext' | '_addRoute'
+    '_clone' | '_ext' | '_addRoute' | '_buildRoute'
 );
 
 type ExceptName<Property, ReservedKeys> = Property extends ReservedKeys ? never : Property;

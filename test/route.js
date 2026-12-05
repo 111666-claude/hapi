@@ -964,4 +964,261 @@ describe('Route', () => {
             expect(res.raw.req._readableState.ended).to.be.true();
         });
     });
+
+    describe('atomic registration', () => {
+
+        it('leaves the table untouched when a path conflict fails mid-batch', () => {
+
+            const server = Hapi.server();
+            server.route({ method: 'GET', path: '/keep', handler: () => null });
+
+            expect(() => {
+
+                server.route([
+                    { method: 'GET', path: '/added-first', handler: () => null },
+                    { method: 'GET', path: '/keep', handler: () => null },
+                    { method: 'GET', path: '/never-added', handler: () => null }
+                ]);
+            }).to.throw(/conflicts with existing/);
+
+            const paths = server.table().map((route) => route.path);
+            expect(paths).to.only.contain(['/keep']);
+        });
+
+        it('leaves the table untouched when a parameter fingerprint conflict fails', () => {
+
+            const server = Hapi.server();
+
+            expect(() => {
+
+                server.route([
+                    { method: 'GET', path: '/{p}', handler: () => null },
+                    { method: 'GET', path: '/{q}', handler: () => null }
+                ]);
+            }).to.throw(/conflicts with existing/);
+
+            expect(server.table()).to.have.length(0);
+        });
+
+        it('leaves the table untouched when a route id conflict fails', () => {
+
+            const server = Hapi.server();
+            server.route({ method: 'GET', path: '/a', options: { id: 'shared' }, handler: () => null });
+
+            expect(() => {
+
+                server.route([
+                    { method: 'GET', path: '/b', options: { id: 'other' }, handler: () => null },
+                    { method: 'GET', path: '/c', options: { id: 'shared' }, handler: () => null },
+                    { method: 'GET', path: '/d', options: { id: 'third' }, handler: () => null }
+                ]);
+            }).to.throw('Route id shared for path /c conflicts with existing path /a');
+
+            const paths = server.table().map((route) => route.path);
+            expect(paths).to.only.contain(['/a']);
+        });
+
+        it('keeps serving requests with the old table after a failed registration', async () => {
+
+            const server = Hapi.server();
+            server.route({ method: 'GET', path: '/old', handler: () => 'old-route' });
+
+            expect(() => {
+
+                server.route([
+                    { method: 'GET', path: '/new', handler: () => null },
+                    { method: 'GET', path: '/new', handler: () => null }
+                ]);
+            }).to.throw(/conflicts with existing/);
+
+            const res = await server.inject('/old');
+            expect(res.statusCode).to.equal(200);
+            expect(res.payload).to.equal('old-route');
+
+            // The server stays usable: a later valid registration commits normally
+
+            server.route({ method: 'GET', path: '/after', handler: () => 'after' });
+            const next = await server.inject('/after');
+            expect(next.statusCode).to.equal(200);
+            expect(next.payload).to.equal('after');
+        });
+
+        it('commits a valid batch all at once', async () => {
+
+            const server = Hapi.server();
+            server.route([
+                { method: 'GET', path: '/one', handler: () => '1' },
+                { method: 'GET', path: '/two', handler: () => '2' },
+                { method: 'POST', path: '/two', handler: () => 'post2' }
+            ]);
+
+            expect(server.table()).to.have.length(3);
+            expect((await server.inject('/two')).payload).to.equal('2');
+            expect((await server.inject({ method: 'POST', url: '/two' })).payload).to.equal('post2');
+        });
+
+        it('is idempotent when the identical definition is added twice', () => {
+
+            const server = Hapi.server();
+            const handler = () => null;
+            const definition = { method: 'GET', path: '/same', options: { id: 'sid' }, handler };
+
+            expect(() => server.route(definition)).to.not.throw();
+            expect(() => server.route(definition)).to.not.throw();
+
+            const table = server.table();
+            expect(table).to.have.length(1);
+            expect(table[0].path).to.equal('/same');
+            expect(server.lookup('sid').path).to.equal('/same');
+        });
+
+        it('is idempotent for a definition without an id', () => {
+
+            const server = Hapi.server();
+            const handler = () => null;
+            const definition = { method: 'GET', path: '/noid', handler };
+
+            server.route(definition);
+            expect(() => server.route(definition)).to.not.throw();
+            expect(server.table()).to.have.length(1);
+        });
+
+        it('rejects an idempotent-looking duplicate whose id differs', () => {
+
+            const server = Hapi.server();
+            const handler = () => null;
+            server.route({ method: 'GET', path: '/x', options: { id: 'one' }, handler });
+
+            expect(() => {
+
+                server.route({ method: 'GET', path: '/x', options: { id: 'two' }, handler });
+            }).to.throw(/conflicts with existing/);
+
+            expect(server.table()).to.have.length(1);
+        });
+
+        it('still rejects a duplicate path with a different handler', () => {
+
+            const server = Hapi.server();
+            server.route({ method: 'GET', path: '/x', handler: () => 'first' });
+
+            expect(() => {
+
+                server.route({ method: 'GET', path: '/x', handler: () => 'second' });
+            }).to.throw(/conflicts with existing/);
+
+            expect(server.table()).to.have.length(1);
+        });
+
+        it('reports the source plugin of both conflicting routes', async () => {
+
+            const server = Hapi.server();
+
+            const first = {
+                name: 'first',
+                register: (srv) => srv.route({ method: 'GET', path: '/x', handler: () => null })
+            };
+
+            let block;
+            const gate = new Promise((resolve) => {
+
+                block = resolve;
+            });
+
+            const second = {
+                name: 'second',
+                register: async (srv) => {
+
+                    srv.route({ method: 'POST', path: '/x', handler: () => null });
+                    await gate;
+                    srv.route({ method: 'GET', path: '/x', handler: () => null });
+                }
+            };
+
+            const failed = server.register(second).catch((err) => err);
+            await server.register(first);
+            block();
+
+            const err = await failed;
+            expect(err).to.be.an.error(/conflicts with existing/);
+            expect(err.message).to.contain('registered by plugin \'first\'');
+
+            const paths = server.table().map((route) => `${route.method} ${route.path}`);
+            expect(paths).to.only.contain(['get /x', 'post /x']);
+
+            const res = await server.inject('/x');
+            expect(res.statusCode).to.equal(204);
+        });
+
+        it('isolates a failing vhost registration from the live vhost table', () => {
+
+            const server = Hapi.server();
+            server.route({ method: 'GET', path: '/x', vhost: 'a.example', handler: () => null });
+
+            expect(() => {
+
+                server.route([
+                    { method: 'GET', path: '/ok', vhost: 'b.example', handler: () => null },
+                    { method: 'GET', path: '/x', vhost: 'a.example', handler: () => null }
+                ]);
+            }).to.throw(/conflicts with existing/);
+
+            expect(server.table()).to.have.length(1);
+            expect(server.table('a.example')).to.have.length(1);
+            expect(server.table('b.example')).to.have.length(0);
+            expect(server.table('a.example')[0].path).to.equal('/x');
+        });
+
+        it('preserves vhost routing across multiple registrations', async () => {
+
+            const server = Hapi.server();
+            server.route({ method: 'GET', path: '/x', vhost: 'a.example', handler: () => 'a' });
+            server.route({ method: 'GET', path: '/x', vhost: 'b.example', handler: () => 'b' });
+
+            const a = await server.inject({ url: '/x', headers: { host: 'a.example' } });
+            const b = await server.inject({ url: '/x', headers: { host: 'b.example' } });
+
+            expect(a.payload).to.equal('a');
+            expect(b.payload).to.equal('b');
+            expect(server.table()).to.have.length(2);
+        });
+
+        it('emits the route event only for the routes in a committed batch', () => {
+
+            const server = Hapi.server();
+            const events = [];
+            server.events.on('route', (route) => events.push(route.path));
+
+            expect(() => {
+
+                server.route([
+                    { method: 'GET', path: '/one', handler: () => null },
+                    { method: 'GET', path: '/one', handler: () => null }
+                ]);
+            }).to.throw(/conflicts with existing/);
+
+            expect(events).to.have.length(0);
+
+            server.route({ method: 'GET', path: '/two', handler: () => null });
+            expect(events).to.only.contain(['/two']);
+        });
+
+        it('keeps the CORS preflight special route working after a swap', async () => {
+
+            const server = Hapi.server({ routes: { cors: true } });
+            server.route({ method: 'DELETE', path: '/item/{id}', handler: () => null });
+
+            const res = await server.inject({
+                method: 'OPTIONS',
+                url: '/item/1',
+                headers: {
+                    origin: 'https://example.com',
+                    'access-control-request-method': 'DELETE'
+                }
+            });
+
+            expect(res.statusCode).to.equal(200);
+            expect(res.headers['access-control-allow-methods']).to.equal('DELETE');
+        });
+    });
 });
