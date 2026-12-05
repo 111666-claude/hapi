@@ -1439,6 +1439,152 @@ describe('transmission', () => {
             expect(res.headers['content-length']).to.equal(1);
         });
 
+        it('head request keeps the identity etag without a content-encoding header', async () => {
+
+            const server = Hapi.server({ compression: { minBytes: 1 } });
+            server.route({ method: 'GET', path: '/', handler: (request, h) => h.response('hello world').etag('v1').type('text/html') });
+
+            const get = await server.inject({ url: '/', headers: { 'accept-encoding': 'gzip' } });
+            expect(get.headers['content-encoding']).to.equal('gzip');
+            expect(get.headers.etag).to.equal('"v1-gzip"');
+
+            const head = await server.inject({ method: 'HEAD', url: '/', headers: { 'accept-encoding': 'gzip' } });
+            expect(head.statusCode).to.equal(200);
+            expect(head.headers['content-encoding']).to.not.exist();
+            expect(head.headers.etag).to.equal('"v1"');
+            expect(head.headers['content-length']).to.equal(11);
+            expect(head.rawPayload).to.have.length(0);
+        });
+
+        it('falls back to an identity response when the encoder fails before commit', async () => {
+
+            const server = Hapi.server({ compression: { minBytes: 1 } });
+            server.encoder('broken', () => {
+
+                throw new Error('encoder failed');
+            });
+            server.route({ method: 'GET', path: '/', handler: (request, h) => h.response('hello world').etag('v1').type('text/html') });
+
+            const logs = [];
+            server.events.on({ name: 'request', channels: 'internal' }, (request, event, tags) => {
+
+                if (tags.response && tags.compression && tags.error) {
+                    logs.push(event);
+                }
+            });
+
+            const res = await server.inject({ url: '/', headers: { 'accept-encoding': 'broken' } });
+            expect(res.statusCode).to.equal(200);
+            expect(res.headers['content-encoding']).to.not.exist();
+            expect(res.headers['content-length']).to.equal(11);
+            expect(res.headers.etag).to.equal('"v1"');
+            expect(res.payload).to.equal('hello world');
+
+            expect(logs).to.have.length(1);
+            expect(logs[0].error.message).to.equal('encoder failed');
+        });
+
+        it('preserves boom error data when the encoder fails before commit', async () => {
+
+            const server = Hapi.server({ compression: { minBytes: 1 } });
+            server.encoder('broken', () => {
+
+                const error = Boom.badImplementation('encoder failed');
+                error.data = { existing: true };
+                throw error;
+            });
+            server.route({ method: 'GET', path: '/', handler: (request, h) => h.response('hello world').type('text/html') });
+
+            const logs = [];
+            server.events.on({ name: 'request', channels: 'internal' }, (request, event, tags) => {
+
+                if (tags.response && tags.compression && tags.error) {
+                    logs.push(event);
+                }
+            });
+
+            const res = await server.inject({ url: '/', headers: { 'accept-encoding': 'broken' } });
+            expect(res.statusCode).to.equal(200);
+            expect(res.payload).to.equal('hello world');
+
+            expect(logs).to.have.length(1);
+            expect(logs[0].error.data).to.equal({ existing: true, encoding: 'broken' });
+        });
+
+        it('falls back to identity for a stream response when the encoder fails before commit', async () => {
+
+            const server = Hapi.server({ compression: { minBytes: 1 } });
+            server.encoder('broken', () => {
+
+                throw new Error('encoder failed');
+            });
+
+            let attached = 0;
+            const handler = (request, h) => {
+
+                const stream = new Stream.Readable({
+                    read() {
+
+                        this.push('stream payload');
+                        this.push(null);
+                    }
+                });
+                stream.setCompressor = () => ++attached;
+
+                return h.response(stream).type('text/html');
+            };
+
+            server.route({ method: 'GET', path: '/', handler });
+
+            const res = await server.inject({ url: '/', headers: { 'accept-encoding': 'broken' } });
+            expect(res.statusCode).to.equal(200);
+            expect(res.headers['content-encoding']).to.not.exist();
+            expect(res.payload).to.equal('stream payload');
+            expect(attached).to.equal(0);
+        });
+
+        it('does not hang when the encoder fails before commit over a real connection', async () => {
+
+            const server = Hapi.server({ compression: { minBytes: 1 } });
+            server.encoder('broken', () => {
+
+                throw new Error('encoder failed');
+            });
+            server.route({ method: 'GET', path: '/', handler: (request, h) => h.response('hello world').type('text/html') });
+
+            await server.start();
+
+            const res = await Wreck.get('http://localhost:' + server.info.port + '/', { headers: { 'accept-encoding': 'broken' } });
+            expect(res.res.statusCode).to.equal(200);
+            expect(res.res.headers['content-encoding']).to.not.exist();
+            expect(res.res.headers['content-length']).to.equal('11');
+            expect(res.payload.toString()).to.equal('hello world');
+
+            await server.stop();
+        });
+
+        it('removes transfer listeners when the response settles', async () => {
+
+            const server = Hapi.server();
+            server.route({ method: 'GET', path: '/', handler: () => 'ok' });
+
+            const counts = [];
+            for (let i = 0; i < 4; ++i) {
+                const res = await server.inject('/');
+                counts.push({
+                    reqAborted: res.raw.req.listenerCount('aborted'),
+                    resClose: res.raw.res.listenerCount('close'),
+                    resError: res.raw.res.listenerCount('error'),
+                    resFinish: res.raw.res.listenerCount('finish')
+                });
+            }
+
+            // The shot injector keeps one of its own listeners per request; the framework removes
+            // its share on settle, so the counts must stay flat rather than accumulate per request
+
+            counts.forEach((count) => expect(count).to.equal(counts[0]));
+        });
+
         it('does not set accept-encoding multiple times', async () => {
 
             const upstream = Hapi.server();
