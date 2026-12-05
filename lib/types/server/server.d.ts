@@ -50,6 +50,16 @@ import {
 } from './methods';
 import { ServerOptions } from './options';
 import { ServerState, ServerStateCookieOptions } from './state';
+import {
+    Transaction,
+    TransactionOptions,
+    SubmitOptions,
+    SubmissionResult,
+    SubmissionSnapshot,
+    StopOutcome,
+    ShutdownOptions,
+    ShutdownResult
+} from './transaction';
 
 /**
  * The general case for decorators added via server.decorate.
@@ -672,10 +682,44 @@ export class Server<A = ServerApplicationState> {
      * Stops the server's listener by refusing to accept any new connections or requests (existing connections will continue until closed or timeout), where:
      * @param options - (optional) object with:
      * * timeout - overrides the timeout in millisecond before forcefully terminating a connection. Defaults to 5000 (5 seconds).
-     * @return Return value: none.
+     * * coalesce - when true, a concurrent stop call joins the in-flight stop promise instead of rejecting with a phase error.
+     * @return Return value: a drain outcome distinguishing a natural drain (`reason: 'drained'`) from a timeout forced close (`reason: 'timeout'`).
      * [See docs](https://github.com/hapijs/hapi/blob/master/API.md#-await-serverstopoptions)
      */
-    stop(options?: {timeout: number} | undefined): Promise<void>;
+    stop(options?: { timeout?: number; coalesce?: boolean } | undefined): Promise<StopOutcome>;
+
+    /**
+     * Creates a rollbackable transaction for a multi-step preparation. Add steps with
+     * `tx.step(name, prepare, compensate)` and execute with `await tx.execute()`. If a
+     * step fails or the transaction is cancelled, compensations run in reverse order
+     * and the resolved result descriptor carries the distinguishable status.
+     */
+    transaction(options?: TransactionOptions | undefined): Transaction;
+
+    /**
+     * Submits an idempotent, recoverable operation keyed by `key`. The first
+     * submission runs `operation(tx)`; repeating the key (while in flight or after
+     * settlement) joins or replays the original outcome and resolves with
+     * `status: 'duplicate'`. Pass `options.signal` to actively cancel; compensations
+     * registered via `tx.record()` run and the result status is `'cancelled'`.
+     */
+    submit<T = unknown>(key: string, operation: (transaction: Transaction) => T | Promise<T>, options?: SubmitOptions | undefined): Promise<SubmissionResult<T>>;
+
+    /**
+     * Returns a recoverable snapshot of a submitted operation by key, or `null` when
+     * no submission with that key exists in this server process.
+     */
+    submission(key: string): SubmissionSnapshot | null;
+
+    /**
+     * Once-only graceful shutdown coordinator. Concurrent and repeated calls within
+     * the same lifecycle generation join the same release pipeline and receive a
+     * `duplicate` flag; the pipeline runs exactly once. The result distinguishes
+     * natural drain from the grace timeout and captures pipeline errors as
+     * `{ ok: false }` instead of rejecting. The classic `server.stop()` contract is
+     * unchanged.
+     */
+    shutdown(options?: ShutdownOptions | undefined): Promise<ShutdownResult>;
 
     /**
      * Returns a copy of the routing table where:

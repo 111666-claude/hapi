@@ -2675,7 +2675,26 @@ connections will continue until closed or timeout), where:
       the server is set as a [group controller](#server.control()), the timeout is per controlled
       server and the controlling server itself. Defaults to `5000` (5 seconds).
 
-Return value: none.
+Return value: a promise resolving to a drain outcome object:
+
+- `status` - always `'stopped'` when the promise resolves.
+- `reason` - one of `'drained'` (all connections closed naturally before the grace
+  timeout), `'timeout'` (the grace timeout force-destroyed open connections),
+  `'clean-disabled'` (`operations.cleanStop` is `false`; the listener waited for all
+  connections to close on their own), or `'not-listening'` (the server was initialized
+  but never started).
+- `timedOut` - `true` when the grace timeout fired and forced connections closed.
+- `drained` - `true` when connections ended without a forced destroy.
+- `forcedConnections`, `idleConnectionsEnded`, `openConnections`, `activeRequests` -
+  counts captured during shutdown.
+- `timeout`, `duration` - the configured grace timeout and elapsed shutdown time in ms.
+
+A repeated `await server.stop()` call after the same lifecycle generation has already
+stopped returns the cached outcome instead of running the release pipeline again. A
+second concurrent `server.stop()` call without `coalesce` keeps the historical phase
+error (`Cannot stop server while in stopping phase`); pass `{ coalesce: true }` to join
+the in-flight stop promise. The transactional [`server.shutdown()`](#server.shutdown())
+coalesces all signals by default.
 
 ```js
 const Hapi = require('@hapi/hapi');
@@ -2688,6 +2707,94 @@ async function example() {
     console.log('Server stopped');
 }
 ```
+
+### <a name="server.shutdown()" /> `await server.shutdown([options])`
+
+Transaction-aware, once-only graceful shutdown. Concurrent and repeated calls within the
+same lifecycle generation (a start/initialize cycle) join the same release pipeline, so
+plugin stop extensions, listener close and resource release run exactly once. Each call
+resolves to a distinguishable result descriptor instead of rejecting on pipeline errors:
+
+- `ok` - `true` when the stop pipeline completed, `false` when a stop extension, cache
+  stop or controlled server failed (the error is in `error` and the phase in `phase`).
+- `status` - `'stopped'` or `'failed'`.
+- `duplicate` - `true` for calls that joined an already-started or completed shutdown.
+- The drain fields from [`server.stop()`](#server.stop) (`reason`, `timedOut`,
+  `drained`, `forcedConnections`, ...) are included on success.
+
+`options` accepts the same `timeout` as `server.stop()`. The classic `server.stop()`
+contract (throwing on failure and on a concurrent stopping call) is unchanged.
+
+```js
+const result = await server.shutdown({ timeout: 5000 });
+if (!result.ok) {
+    server.log(['shutdown', 'error'], result.error);
+}
+```
+
+### <a name="server.transaction()" /> `server.transaction([options])`
+
+Creates a rollbackable transaction (saga coordinator) for a multi-step preparation.
+Steps are added with `tx.step(name, prepare, compensate)` and executed with
+`await tx.execute()`; if a step fails or `tx.requestCancel()` is called, the
+compensations of completed actions run in reverse registration order and the resolved
+result carries a distinguishable `status` (`'committed'`, `'rolled-back'`,
+`'cancelled'`, `'failed'`). Effects already applied can be compensated in journal mode
+with `tx.record(name, undo)`. `options` may provide `id`, `label`, and an AbortSignal
+(`signal`) for external cancellation. `Hapi.Transaction` and `Hapi.TransactionStatus`
+are also exported.
+
+The server boot itself uses the same compensation log: when an `onPreStart` extension
+(or cache start / controlled initialization) fails, every method, cached method
+segment, server/realm extension, registration record and `expose()` value published during
+that generation is undone in reverse order, started caches are stopped, and the server
+returns to a clean `'stopped'` phase (recorded on `server._core.bootRollback`) so the
+attempt can be retried. A failed `server.register([...])` batch likewise rolls back
+the publications made by that batch before rejecting.
+
+```js
+const tx = server.transaction({ id: 'provision' });
+tx.step('schema', () => db.createSchema(), () => db.dropSchema());
+tx.step('seed', () => db.seed(), () => db.clear());
+const outcome = await tx.execute();
+```
+
+### <a name="server.submit()" /> `await server.submit(key, operation, [options])`
+
+Submits an idempotent, recoverable operation keyed by a non-empty string `key`:
+
+- The first submission runs `operation(tx)`; a returned value is the committed `result`.
+  Compensations registered with `tx.record()` run if the operation throws or is
+  cancelled, yielding `status: 'rolled-back'` (or `'failed'` if a compensation errors).
+- Repeating the same key while the first submission is in flight joins it; after
+  settlement the original outcome is replayed. Duplicate calls resolve with
+  `status: 'duplicate'`, `duplicate: true`, and `originalStatus` set to the original
+  terminal status, so the operation never executes twice and incomplete work cannot
+  pollute confirmed state.
+- `options.signal` (an `AbortSignal`) or `tx.requestCancel()` actively cancels the
+  operation; compensations run and the result status is `'cancelled'`.
+- `options.label` labels the underlying transaction (defaults to the key).
+
+Use [`server.submission(key)`](#server.submission()) to fetch a plain snapshot of a
+recorded submission for recovery or inspection.
+
+```js
+const result = await server.submit('charge:order-42', async (tx) => {
+
+    tx.record('refund', () => payments.refund(orderId));
+    return payments.charge(orderId);
+});
+
+if (result.status === 'duplicate') {
+    console.log('replayed outcome:', result.originalStatus, result.result);
+}
+```
+
+### <a name="server.submission()" /> `server.submission(key)`
+
+Returns a recoverable snapshot (`key`, `status`, timestamps, duration and
+`transaction.snapshot()`) of the submission recorded under `key`, or `null` when no
+such submission exists in the server process.
 
 ### <a name="server.table()" /> `server.table([host])`
 

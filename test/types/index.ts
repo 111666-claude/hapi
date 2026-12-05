@@ -15,7 +15,12 @@ import {
     UserCredentials,
     ServerRegisterPluginObject,
     Lifecycle,
-    CachedServerMethod
+    CachedServerMethod,
+    Transaction,
+    TransactionSnapshot,
+    SubmissionResult,
+    ShutdownResult,
+    StopOutcome
 } from '../..';
 
 const { expect: check } = lab;
@@ -577,3 +582,52 @@ const qsParsedRoute: ServerRoute<{ Query: { filter: Record<string, unknown>; q?:
 };
 
 server.route(qsParsedRoute);
+
+// Transactional lifecycle API
+
+const tx: Transaction = server.transaction({ id: 'boot-tx', label: 'boot' });
+check.type<Transaction>(tx);
+
+tx.step('prepare', async (ctx) => {
+
+    check.type<string>(ctx.id);
+    check.type<boolean>(ctx.signal.aborted);
+    ctx.cancel('cancel');
+
+    return 1;
+}, async (value) => {
+
+    check.type<number | undefined>(value);
+});
+
+const txResult = await tx.execute();
+check.type<'committed' | 'rolled-back' | 'cancelled' | 'failed' | 'pending' | 'running'>(txResult.status);
+
+const submitResult: SubmissionResult<string> = await server.submit<string>('my-key', async (transaction) => {
+
+    check.type<Transaction>(transaction);
+    transaction.record('release', async () => { });
+
+    return 'done';
+}, { signal: new AbortController().signal });
+
+check.type<string>(submitResult.result);
+check.type<boolean>(submitResult.duplicate);
+check.type<string>(submitResult.key);
+
+const snapshot = server.submission('my-key');
+if (snapshot) {
+    check.type<string>(snapshot.status);
+    check.type<TransactionSnapshot | null>(snapshot.transaction);
+}
+
+const stopOutcome: StopOutcome = await server.stop({ timeout: 1000, coalesce: true });
+check.type<'drained' | 'timeout' | 'clean-disabled' | 'not-listening'>(stopOutcome.reason);
+check.type<boolean>(stopOutcome.timedOut);
+
+const shutdownResult: ShutdownResult = await server.shutdown({ timeout: 1000 });
+check.type<boolean>(shutdownResult.ok);
+check.type<boolean>(shutdownResult.duplicate);
+if (!shutdownResult.ok) {
+    check.type<Error | undefined>(shutdownResult.error);
+}
