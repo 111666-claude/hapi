@@ -10,6 +10,7 @@ export * from './response';
 export * from './request';
 export * from './route';
 export * from './server';
+export * from './upload';
 export * from './utils';
 
 // Kept for backwards compatibility only (remove in next major)

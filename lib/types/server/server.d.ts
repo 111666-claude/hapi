@@ -28,6 +28,7 @@ import {
     ServerRoute
 } from '../route';
 import { HTTP_METHODS, Lifecycle } from '../utils';
+import { UploadRegistry } from '../upload';
 import { ServerAuth } from './auth';
 import { ServerCache } from './cache';
 import { ContentDecoders, ContentEncoders } from './encoders';
@@ -128,6 +129,12 @@ export class Server<A = ServerApplicationState> {
      * [See docs](https://github.com/hapijs/hapi/blob/master/API.md#-serverapp)
      */
     app: A;
+
+    /**
+     * Server-wide idempotent upload submission registry used by `route.options.upload.idempotency`
+     * when no explicit registry is configured.
+     */
+    readonly uploads: UploadRegistry;
 
     /**
      * Server Auth: properties and methods

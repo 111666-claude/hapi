@@ -4,6 +4,7 @@ import { ObjectSchema, ValidationOptions, SchemaMap, Schema } from 'joi';
 import { PluginSpecificConfiguration} from './plugin';
 import { MergeType, ReqRef, ReqRefDefaults, MergeRefs, AuthMode } from './request';
 import { ContentDecoders, ContentEncoders, RouteRequestExtType, RouteExtObject, Server } from './server';
+import { RouteOptionsUpload } from './upload';
 import { Lifecycle, Json, HTTP_METHODS } from './utils';
 
 /**
@@ -867,6 +868,14 @@ export interface CommonRouteProperties<Refs extends ReqRef = ReqRefDefaults> {
      * [See docs](https://github.com/hapijs/hapi/blob/master/API.md#-routeoptionsvalidate)
      */
     validate?: RouteOptionsValidate | undefined;
+
+    /**
+     * Opt-in staged upload chain. When set to an object or `true`, request reception,
+     * media-type/size checks, decoding, payload schema validation and the idempotency claim
+     * run as one atomic stage before authorization access, onPreHandler extensions and the
+     * handler. Omit or set to `false` to keep the historical pipeline and ordering.
+     */
+    upload?: RouteOptionsUpload | true | false | undefined;
 }
 
 export interface AccessScopes {
