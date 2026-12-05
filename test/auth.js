@@ -460,6 +460,230 @@ describe('authentication', () => {
             expect(res.result).to.equal('second');
         });
 
+        it('does not publish data or state from a failed strategy when falling back', async () => {
+
+            const server = Hapi.server();
+            server.state('sid', { ttl: 60 * 1000, isSecure: false, isHttpOnly: true });
+
+            // A failed attempt that carries partial data and rotates a cookie, then signals a missing challenge
+            server.auth.scheme('leaky', () => ({
+
+                authenticate: (request, h) => {
+
+                    h.state('sid', 'ghost-cookie');
+                    return h.unauthenticated(Boom.unauthorized(null, 'Leaky'), { credentials: { user: 'ghost' }, artifacts: { token: 'ghost-token' } });
+                }
+            }));
+
+            // The next attempt must start from a pristine auth state
+            const observedDuringAttempt = [];
+            server.auth.scheme('snooper', () => ({
+
+                authenticate: (request, h) => {
+
+                    observedDuringAttempt.push({ strategy: request.auth.strategy, credentials: request.auth.credentials, artifacts: request.auth.artifacts });
+                    return Boom.unauthorized(null, 'Snooper');
+                }
+            }));
+
+            server.auth.scheme('custom', internals.implementation);
+            server.auth.strategy('first', 'leaky');
+            server.auth.strategy('second', 'snooper');
+            server.auth.strategy('third', 'custom', { users: { steve: {} } });
+
+            server.route({
+                method: 'GET',
+                path: '/',
+                options: {
+                    handler: (request) => ({
+
+                        isAuthenticated: request.auth.isAuthenticated,
+                        strategy: request.auth.strategy,
+                        credentials: request.auth.credentials,
+                        artifacts: request.auth.artifacts
+                    }),
+                    auth: {
+                        strategies: ['first', 'second', 'third'],
+                        mode: 'try'
+                    }
+                }
+            });
+
+            // Every attempt fails: a clean, aggregated unauthenticated state with no residue
+            const failed = await server.inject({ url: '/', headers: { cookie: 'sid=original' } });
+            expect(failed.statusCode).to.equal(200);
+            expect(failed.result.isAuthenticated).to.be.false();
+            expect(failed.result.strategy).to.be.null();
+            expect(failed.result.credentials).to.be.null();
+            expect(failed.result.artifacts).to.be.null();
+            expect(failed.headers['set-cookie']).to.not.exist();
+            expect(observedDuringAttempt).to.have.length(1);
+            expect(observedDuringAttempt[0]).to.equal({ strategy: null, credentials: null, artifacts: null });
+
+            // The final strategy succeeds: only its result is published, no residue from earlier attempts
+            const res = await server.inject({ url: '/', headers: { authorization: 'Custom steve', cookie: 'sid=original' } });
+            expect(res.statusCode).to.equal(200);
+            expect(res.result.isAuthenticated).to.be.true();
+            expect(res.result.strategy).to.equal('third');
+            expect(res.result.credentials.user).to.not.equal('ghost');
+            expect(res.result.artifacts).to.not.equal({ token: 'ghost-token' });
+            expect(res.headers['set-cookie']).to.not.exist();
+        });
+
+        it('rolls back cookie state from a failed strategy when falling back', async () => {
+
+            const server = Hapi.server();
+            server.state('sid', { ttl: 60 * 1000, isSecure: false, isHttpOnly: true });
+
+            server.auth.scheme('rotating', () => ({
+
+                authenticate: (request, h) => {
+
+                    h.state('sid', 'rotated-by-failed-strategy');
+                    return h.unauthenticated(Boom.unauthorized(null, 'Rotating'));
+                }
+            }));
+
+            server.auth.scheme('custom', internals.implementation);
+            server.auth.strategy('first', 'rotating');
+            server.auth.strategy('second', 'custom', { users: { steve: {} } });
+
+            server.route({
+                method: 'GET',
+                path: '/',
+                options: {
+                    handler: () => 'ok',
+                    auth: {
+                        strategies: ['first', 'second']
+                    }
+                }
+            });
+
+            const res = await server.inject({ url: '/', headers: { authorization: 'Custom steve', cookie: 'sid=original' } });
+            expect(res.statusCode).to.equal(200);
+            expect(res.headers['set-cookie']).to.not.exist();
+        });
+
+        it('rolls back cookie rotation when authentication fails outright', async () => {
+
+            const server = Hapi.server();
+            server.state('sid', { ttl: 60 * 1000, isSecure: false, isHttpOnly: true });
+
+            server.auth.scheme('rotating', () => ({
+
+                authenticate: (request, h) => {
+
+                    h.state('sid', 'rotated-by-failed-strategy');
+                    return h.unauthenticated(Boom.unauthorized('bad credentials', 'Rotating'));
+                }
+            }));
+
+            server.auth.strategy('default', 'rotating');
+            server.auth.default('default');
+            server.route({ method: 'GET', path: '/', handler: () => 'ok' });
+
+            const res = await server.inject({ url: '/', headers: { cookie: 'sid=original' } });
+            expect(res.statusCode).to.equal(401);
+            expect(res.headers['set-cookie']).to.not.exist();
+        });
+
+        it('keeps cookie state from a successful strategy', async () => {
+
+            const server = Hapi.server();
+            server.state('sid', { ttl: 60 * 1000, isSecure: false, isHttpOnly: true });
+
+            server.auth.scheme('rotating', () => ({
+
+                authenticate: (request, h) => {
+
+                    h.state('sid', 'rotated-by-successful-strategy');
+                    return h.authenticated({ credentials: { user: 'steve' } });
+                }
+            }));
+
+            server.auth.strategy('default', 'rotating');
+            server.auth.default('default');
+            server.route({ method: 'GET', path: '/', handler: () => 'ok' });
+
+            const res = await server.inject({ url: '/', headers: { cookie: 'sid=original' } });
+            expect(res.statusCode).to.equal(200);
+            expect(res.headers['set-cookie']).to.exist();
+            expect(res.headers['set-cookie'][0]).to.startWith('sid=rotated-by-successful-strategy');
+        });
+
+        it('leaves a clean auth state and an aggregated error when all strategies fail', async () => {
+
+            const server = Hapi.server();
+            server.state('sid-a', { ttl: 60 * 1000, isSecure: false, isHttpOnly: true });
+            server.state('sid-b', { ttl: 60 * 1000, isSecure: false, isHttpOnly: true });
+
+            server.auth.scheme('missing-a', () => ({
+
+                authenticate: (request, h) => {
+
+                    h.state('sid-a', 'rotated-by-a');
+                    return h.unauthenticated(Boom.unauthorized(null, 'A'));
+                }
+            }));
+
+            server.auth.scheme('missing-b', () => ({
+
+                authenticate: (request, h) => {
+
+                    h.state('sid-b', 'rotated-by-b');
+                    return h.unauthenticated(Boom.unauthorized(null, 'B'));
+                }
+            }));
+
+            server.auth.strategy('first', 'missing-a');
+            server.auth.strategy('second', 'missing-b');
+
+            server.route({
+                method: 'GET',
+                path: '/required',
+                options: {
+                    handler: () => 'ok',
+                    auth: {
+                        strategies: ['first', 'second']
+                    }
+                }
+            });
+
+            server.route({
+                method: 'GET',
+                path: '/optional',
+                options: {
+                    handler: (request) => ({
+                        isAuthenticated: request.auth.isAuthenticated,
+                        credentials: request.auth.credentials,
+                        artifacts: request.auth.artifacts,
+                        strategy: request.auth.strategy,
+                        error: request.auth.error.message
+                    }),
+                    auth: {
+                        strategies: ['first', 'second'],
+                        mode: 'optional'
+                    }
+                }
+            });
+
+            const required = await server.inject({ url: '/required', headers: { cookie: 'sid-a=original' } });
+            expect(required.statusCode).to.equal(401);
+            expect(required.headers['www-authenticate']).to.equal('A, B');
+            expect(required.headers['set-cookie']).to.not.exist();
+
+            const optional = await server.inject('/optional');
+            expect(optional.statusCode).to.equal(200);
+            expect(optional.result).to.equal({
+                isAuthenticated: false,
+                credentials: null,
+                artifacts: null,
+                strategy: null,
+                error: 'Missing authentication'
+            });
+            expect(optional.headers['set-cookie']).to.not.exist();
+        });
+
         it('authenticates using credentials object', async () => {
 
             const server = Hapi.server();
